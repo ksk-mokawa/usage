@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""Claude / Codex / Gemini (agy) / Grok の利用枠をまとめて表示する。
+
+標準ライブラリだけで動く。認証トークンは HTTP ヘッダーにだけ使い、
+画面・ログ・コマンドライン引数には出さない。
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+VERSION = "1.1.0"
+EXCLUDED_AGY_GROUPS = ("claude", "gpt")  # agy の枠グループ名にこの語を含むものは扱わない
+WARN, CRIT = 75, 90  # 消費率がこの値以上で黄・赤（判定では「注意」「非推奨」）にする
+PACE_MIN_USED = 50  # これ以上使っていて、期間の経過より速く減っている枠は「注意」にする
+CACHE_SECONDS = 300  # 取得結果を使い回す既定の時間
+ERROR_CACHE_SECONDS = 60  # 取得失敗を使い回す上限
+CACHE_VERSION = 2  # 保存する内容が変わったら上げる（古いキャッシュを使わせない）
+BAR_WIDTH = 24
+WEEKDAYS = "月火水木金土日"
+WINDOW_LABELS = {300: "5時間", 1440: "1日", 10080: "週間"}
+
+
+class Unavailable(Exception):
+    """利用者にそのまま見せてよい失敗理由。秘密情報を含めないこと。"""
+
+
+# ---------------------------------------------------------------- 取得まわり
+
+
+def epoch(value):
+    """ISO 8601 文字列または epoch 秒を epoch 秒にする。無ければ None。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+
+
+def row(label, used, reset=None, minutes=None, start=None, scope=None):
+    """1本のバーに対応する枠。used は消費率（0〜100）。
+
+    scope はその枠が縛るモデルのまとまり（None はサービス全体）。おすすめ判定の単位になる。
+    """
+    if start is None and reset is not None and minutes:
+        start = reset - minutes * 60
+    return {"label": label, "scope": scope, "used": float(used), "reset": reset, "start": start}
+
+
+def window_label(minutes):
+    if minutes in WINDOW_LABELS:
+        return WINDOW_LABELS[minutes]
+    if minutes and minutes % 1440 == 0:
+        return f"{minutes // 1440}日"
+    if minutes and minutes % 60 == 0:
+        return f"{minutes // 60}時間"
+    return f"{minutes}分" if minutes else "枠"
+
+
+def http_json(url, token, headers, timeout, relogin):
+    request = urllib.request.Request(
+        url, headers={**headers, "Authorization": f"Bearer {token}", "User-Agent": "usage-cli"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        # 応答本文は出さない（何が含まれるか保証できないため、状態コードだけ伝える）
+        if exc.code in (401, 403):
+            raise Unavailable(f"認証が通りません（HTTP {exc.code}）。{relogin}") from None
+        raise Unavailable(f"照会に失敗しました（HTTP {exc.code}）。") from None
+    except TimeoutError:
+        raise Unavailable(f"{timeout:g} 秒以内に応答がありません。") from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise Unavailable(f"{timeout:g} 秒以内に応答がありません。") from None
+        raise Unavailable("接続できません（ネットワークを確認してください）。") from None
+
+
+def run_json(args, timeout, env=None, cwd=None):
+    if not shutil.which(args[0]):
+        raise Unavailable(f"{args[0]} コマンドが見つかりません。")
+    try:
+        result = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            env=env and {**os.environ, **env},
+            cwd=cwd,
+        )
+    except subprocess.TimeoutExpired:
+        raise Unavailable(f"{args[0]} が {timeout:g} 秒以内に終わりません。") from None
+    if result.returncode != 0:
+        raise Unavailable(f"{args[0]} が失敗しました（終了コード {result.returncode}）。")
+    return json.loads(result.stdout)
+
+
+def fetch_claude(timeout):
+    relogin = "Claude Code を起動してログインし直してください。"
+    try:
+        credentials = run_json(
+            ["/usr/bin/security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            timeout,
+        )
+        token = credentials["claudeAiOauth"]["accessToken"]
+    except (KeyError, TypeError, ValueError):
+        raise Unavailable(f"キーチェーンの認証情報を読めません。{relogin}") from None
+    data = http_json(
+        "https://api.anthropic.com/api/oauth/usage",
+        token,
+        {"anthropic-beta": "oauth-2025-04-20"},
+        timeout,
+        relogin,
+    )
+
+    groups = {"weekly": 10080, "five_hour": 300, "session": 300}
+    rows, seen = [], set()
+
+    def add(minutes, scope, used, resets_at):
+        reset = epoch(resets_at)
+        # limits[] と上位キーの両方に出る同じ枠は1本にまとめる。
+        # 消費率は両者で端数が違うので、期間・リセット時刻・対象モデルで同一と判定する
+        key = (minutes, reset, (scope or "").lower())
+        if used is None or key in seen:
+            return
+        seen.add(key)
+        label = f"{window_label(minutes)}（{scope or '全モデル'}）"
+        rows.append(row(label, used, reset, minutes, scope=scope or None))
+
+    for limit in data.get("limits") or []:
+        model = ((limit.get("scope") or {}).get("model") or {}).get("display_name")
+        used = limit.get("percent_precise", limit.get("percent"))
+        add(groups.get(limit.get("group")), model, used, limit.get("resets_at"))
+    # limits[] に載らない枠（5時間枠など）が上位キーにだけ出る場合に備える
+    for key, limit in data.items():
+        if not isinstance(limit, dict) or key.endswith("_breakdown"):
+            continue
+        for prefix, minutes in (("five_hour", 300), ("seven_day", 10080)):
+            if key.startswith(prefix):
+                scope = key[len(prefix) :].strip("_")
+                add(minutes, scope, limit.get("utilization"), limit.get("resets_at"))
+
+    notes = []
+    extra = data.get("extra_usage") or {}
+    if extra.get("is_enabled"):
+        text = "追加利用（枠を超えた分の従量課金）: 有効"
+        if extra.get("utilization") is not None:
+            text += f"・上限の {extra['utilization']:g}% を使用"
+        notes.append(text)
+    else:
+        notes.append("追加利用（枠を超えた分の従量課金）: 無効")
+    # Claude では「全モデル」の枠が Fable などモデル別の枠にも重ねてかかる
+    return {"rows": rows, "notes": notes, "base_limits_all": True}
+
+
+def codex_rpc(timeout):
+    """codex app-server に JSON-RPC を流し、id=2 の応答が来た時点で打ち切る。"""
+    if not shutil.which("codex"):
+        raise Unavailable("codex コマンドが見つかりません。")
+    messages = [
+        {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "usage", "version": "1"}}},
+        {"method": "initialized"},
+        {"id": 2, "method": "account/rateLimits/read"},
+    ]
+    server = subprocess.Popen(
+        ["codex", "app-server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    killer = threading.Timer(timeout, server.kill)
+    killer.start()
+    try:
+        server.stdin.write("".join(json.dumps(m) + "\n" for m in messages))
+        server.stdin.flush()
+        for line in server.stdout:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if message.get("id") == 2:
+                if message.get("error"):
+                    raise Unavailable("Codex が利用枠を返しません。codex でログインを確認してください。")
+                return message["result"]
+        raise Unavailable(f"codex app-server から {timeout:g} 秒以内に応答がありません。")
+    except BrokenPipeError:
+        raise Unavailable("codex app-server を起動できません。") from None
+    finally:
+        killer.cancel()
+        server.kill()
+        server.wait()
+
+
+def fetch_codex(timeout):
+    result = codex_rpc(timeout)
+    limits = (result.get("rateLimitsByLimitId") or {}).get("codex") or result.get("rateLimits") or {}
+    rows = []
+    for key in ("primary", "secondary"):
+        window = limits.get(key)
+        if window:
+            minutes = window.get("windowDurationMins")
+            rows.append(row(window_label(minutes), window["usedPercent"], epoch(window.get("resetsAt")), minutes))
+
+    notes = []
+    credits = limits.get("credits") or {}
+    if credits.get("unlimited"):
+        notes.append("クレジット: 無制限")
+    elif credits.get("hasCredits") and credits.get("balance") is not None:
+        notes.append(f"クレジット残高: {float(credits['balance']):,.0f}")
+    resets = result.get("rateLimitResetCredits") or {}
+    if resets.get("availableCount"):
+        text = f"枠のリセット権: {resets['availableCount']} 回分"
+        expiries = [c["expiresAt"] for c in resets.get("credits") or [] if c.get("expiresAt")]
+        if expiries:
+            text += f"（期限 {format_time(min(expiries))}）"
+        notes.append(text)
+    blocked = {"rows": rows, "notes": notes}
+    reached = limits.get("rateLimitReachedType") or limits.get("spendControlReached")
+    if reached or result.get("ordinaryUsageAllowed") is False:
+        blocked["blocked"] = "利用制限または支出制限に達しています"
+        notes.append(blocked["blocked"])
+    return blocked
+
+
+def fetch_gemini(timeout):
+    # codexbar（steipete/CodexBar）の Antigravity 対応にならった呼び方:
+    # 利用枠を見るだけで agy の自動更新が走らないようにし（値は小文字の true が必要）、
+    # 作業中のディレクトリを agy のワークスペースとして扱わせないよう一時ディレクトリで実行する
+    with tempfile.TemporaryDirectory() as workdir:
+        data = run_json(
+            ["agy", "usage", "--json"], timeout, env={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}, cwd=workdir
+        )
+    if "groups" not in data:
+        if data.get("status") != "SUCCESS":
+            raise Unavailable("agy が利用枠を返しません。agy でログインを確認してください。")
+        data = data["command"]["data"]
+    minutes_by_window = {"weekly": 10080, "5h": 300}
+    rows = []
+    for group in data["groups"]:
+        name = group.get("name", "").replace(" Models", "").replace(" models", "")
+        if any(word in name.lower() for word in EXCLUDED_AGY_GROUPS):
+            continue  # agy 経由の Claude / GPT 枠は使わないので、表示にも判定にも出さない
+        for bucket in group.get("buckets") or []:
+            remaining = bucket.get("remaining_fraction", bucket.get("remainingFraction"))
+            if not isinstance(remaining, (int, float)):
+                continue  # 値が無い枠は「0% 使用」と誤表示せず、出さない
+            minutes = minutes_by_window.get(bucket.get("window"))
+            label = f"{window_label(minutes) if minutes else bucket.get('window', '枠')}（{name}）"
+            reset = epoch(bucket.get("reset_time", bucket.get("resetTime")))
+            # Gemini 系が主の枠。agy 経由の Claude / GPT などは別のまとまりとして扱う
+            scope = None if name == "Gemini" else name
+            rows.append(row(label, (1 - remaining) * 100, reset, minutes, scope=scope))
+    return {"rows": rows, "notes": []}
+
+
+def grok_official(timeout):
+    """公式の `grok usage --json` で取る。このビルドで使えなければ None。
+
+    新しい grok（Cursor アカウントでログインする統合版）はこれで取れる。そのトークンは
+    xAI の課金 API には通らないので、こちらを先に試す。
+    """
+    try:
+        data = run_json(["grok", "usage", "--json"], timeout)
+    except (Unavailable, ValueError):  # 古いビルドは JSON ではなく案内文を返す
+        return None
+    if not isinstance(data, dict) or data.get("status") != "ok" or data.get("usedPercent") is None:
+        return None
+    periods = {"weekly": ("週間", 10080), "monthly": ("月間", None)}
+    name, minutes = periods.get(data.get("period"), ("期間", None))
+    notes = []
+    pay = data.get("payAsYouGo") or {}
+    if pay.get("mode"):
+        notes.append(f"従量課金（pay as you go）: {pay['mode']}・利用額 ${(pay.get('usedCents') or 0) / 100:,.2f}")
+    return {"rows": [row(f"{name}クレジット", data["usedPercent"], epoch(data.get("resetsAt")), minutes)], "notes": notes}
+
+
+def fetch_grok(timeout):
+    official = grok_official(timeout)
+    if official:
+        return official
+    relogin = "grok を起動してログインし直してください。"
+    try:
+        credentials = json.loads((Path.home() / ".grok/auth.json").read_text())
+    except (OSError, ValueError):
+        raise Unavailable(f"~/.grok/auth.json を読めません。{relogin}") from None
+    entries = credentials.values() if isinstance(credentials, dict) else credentials
+    accounts = [e for e in entries if isinstance(e, dict) and e.get("key")]
+    if not accounts:
+        raise Unavailable(f"ログイン情報がありません。{relogin}")
+    account = accounts[0]
+    try:
+        expires = epoch(account.get("expires_at"))
+    except ValueError:
+        expires = None
+    if expires is not None and expires <= time.time():
+        raise Unavailable(
+            f"アクセストークンが {format_time(expires)} に期限切れです。"
+            "grok を起動してログイン状態を更新してください。"
+        )
+    data = http_json(
+        "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
+        account["key"],
+        {"x-xai-token-auth": "xai-grok-cli"},
+        timeout,
+        relogin,
+    )
+    config = data["config"]
+    period = config.get("currentPeriod") or {}
+    kinds = {"USAGE_PERIOD_TYPE_WEEKLY": "週間", "USAGE_PERIOD_TYPE_MONTHLY": "月間"}
+    label = f"{kinds.get(period.get('type') or period.get('kind'), '期間')}クレジット"
+    rows = [row(label, config["creditUsagePercent"], epoch(period.get("end")), start=epoch(period.get("start")))]
+    notes = []
+    prepaid = (config.get("prepaidBalance") or {}).get("val")
+    if prepaid:
+        notes.append(f"プリペイド残高: {prepaid}")
+    if data.get("onDemandEnabled"):
+        notes.append("従量課金（オンデマンド）: 有効")
+    return {"rows": rows, "notes": notes}
+
+
+SERVICES = {
+    "claude": ("Claude", fetch_claude),
+    "codex": ("Codex", fetch_codex),
+    "gemini": ("Gemini", fetch_gemini),
+    "grok": ("Grok", fetch_grok),
+}
+
+
+def collect(key, timeout):
+    """1サービス分を取得する。どんな失敗もここで受け止め、他のサービスに波及させない。"""
+    name, fetch = SERVICES[key]
+    started = time.monotonic()
+    try:
+        result = fetch(timeout)
+        if not result["rows"]:
+            raise Unavailable("利用枠の情報がありません。")
+    except Unavailable as exc:
+        result = {"error": str(exc)}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        result = {"error": "応答の形式が想定と違います（サービス側の仕様変更の可能性）。"}
+    except OSError:
+        result = {"error": "コマンドの実行または通信に失敗しました。"}
+    except Exception as exc:  # 想定外の失敗でも他のサービスを巻き込まない。詳細は出さず種類だけ示す
+        result = {"error": f"想定外のエラーで取得できません（{type(exc).__name__}）。"}
+    return {
+        "key": key,
+        "name": name,
+        "seconds": round(time.monotonic() - started, 1),
+        "fetched_at": int(time.time()),
+        **result,
+    }
+
+
+# ---------------------------------------------------------------- キャッシュ
+
+
+def cache_path():
+    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(base) / "usage" / "services.json"
+
+
+def load_cache():
+    try:
+        data = json.loads(cache_path().read_text())
+        return data["services"] if data.get("version") == CACHE_VERSION else {}
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return {}
+
+
+def save_cache(services):
+    """利用枠の数値だけを保存する（トークンは含まれない）。失敗しても表示は続ける。"""
+    path = cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.touch(mode=0o600)
+        temporary.write_text(json.dumps({"version": CACHE_VERSION, "services": services}, ensure_ascii=False))
+        os.replace(temporary, path)  # 途中まで書かれたファイルを別の実行が読まないよう、置き換えで更新する
+    except OSError:
+        pass
+
+
+def fresh(entry, ttl, now):
+    """キャッシュした1サービス分をまだ使ってよいか。"""
+    if not isinstance(entry, dict) or not isinstance(entry.get("fetched_at"), (int, float)):
+        return False
+    age = now - entry["fetched_at"]
+    rows = entry.get("rows")
+    if "error" not in entry and not (
+        isinstance(rows, list) and rows and all(isinstance(r, dict) and "used" in r and "label" in r for r in rows)
+    ):
+        return False  # 壊れた・古い形式のキャッシュは使わずに取り直す
+    if "error" in entry:
+        # 失敗は短めに覚える（連続呼び出しで毎回タイムアウトを待たない／ログインし直した後は早く反映する）
+        return 0 <= age < min(ttl, ERROR_CACHE_SECONDS)
+    # 枠がリセット時刻を過ぎたら、キャッシュの消費率はもう古い
+    reset_passed = any(r.get("reset") and r["reset"] <= now for r in entry.get("rows", []))
+    return 0 <= age < ttl and not reset_passed
+
+
+def gather(keys, timeout, ttl, now):
+    cache = load_cache() if ttl > 0 else {}
+    results = {k: {**cache[k], "cached": True} for k in keys if fresh(cache.get(k), ttl, now)}
+    missing = [k for k in keys if k not in results]
+    if missing:
+        with ThreadPoolExecutor(max_workers=len(missing)) as pool:
+            for result in pool.map(lambda k: collect(k, timeout), missing):
+                results[result["key"]] = {**result, "cached": False}
+        merged = {**load_cache(), **{k: {**results[k]} for k in missing}}
+        for entry in merged.values():
+            entry.pop("cached", None)
+        save_cache(merged)
+    return [results[k] for k in keys]
+
+
+# ---------------------------------------------------------------- おすすめ判定
+
+STATUSES = ("recommended", "caution", "avoid")  # 軽い順。重いほうが優先される
+STATUS_LABELS = {"recommended": "おすすめ", "caution": "注意", "avoid": "非推奨"}
+
+
+def elapsed_fraction(r, now):
+    """期間がどこまで経過したか（0〜1）。期間が分からなければ None。"""
+    if r.get("reset") and r.get("start") and r["reset"] > r["start"]:
+        return min(1.0, max(0.0, (now - r["start"]) / (r["reset"] - r["start"])))
+    return None
+
+
+def judge_row(r, now):
+    """1本の枠から (判定, 理由) を出す。"""
+    used = r["used"]
+    until = f"（{format_time(r['reset'])} にリセット）" if r.get("reset") else ""
+    if used >= 100:
+        return "avoid", f"{r['label']}が上限に到達{until}"
+    if used >= CRIT:
+        return "avoid", f"{r['label']}が枯渇間近・{used:.0f}% 使用{until}"
+    if used >= WARN:
+        return "caution", f"{r['label']}の残りが少ない・{used:.0f}% 使用{until}"
+    elapsed = elapsed_fraction(r, now)
+    if elapsed and used >= PACE_MIN_USED and used >= elapsed * 100:
+        return "caution", f"{r['label']}がこのペースだとリセット前に尽きる・{used:.0f}% 使用{until}"
+    return "recommended", f"{r['label']}は {used:.0f}% 使用で余裕あり"
+
+
+def slug(text):
+    return "-".join("".join(c if c.isalnum() else " " for c in text.lower()).split())
+
+
+def judge_models(results, now):
+    """枠を共有するモデルのまとまりごとに、使ってよいかを判定する。
+
+    並び順がそのまま優先順位: おすすめ → 注意 → 非推奨、同じ判定の中では残りが多い順。
+    """
+    models = []
+    for service in results:
+        base = {"service": service["key"], "fetched_at": service.get("fetched_at")}
+        if "error" in service:
+            models.append({
+                **base, "id": service["key"], "name": service["name"], "status": "avoid",
+                "reason": f"利用枠を取得できない: {service['error']}",
+                "scope": None, "excludes": [],
+                "used_percent": None, "remaining_percent": None, "limiting_window": None,
+                "resets_at": None, "resets_in_seconds": None,
+            })  # fmt: skip
+            continue
+        rows = service["rows"]
+        scopes = list(dict.fromkeys(r.get("scope") for r in rows))
+        for scope in scopes:
+            own = [r for r in rows if r.get("scope") == scope]
+            if scope is not None and service.get("base_limits_all"):
+                own += [r for r in rows if r.get("scope") is None]
+            # いちばん厳しい枠がそのモデルの判定になる
+            verdicts = [(*judge_row(r, now), r) for r in own]
+            status, reason, worst = max(verdicts, key=lambda v: (STATUSES.index(v[0]), v[2]["used"]))
+            if service.get("blocked"):
+                status, reason = "avoid", service["blocked"]
+            used = min(100.0, max(0.0, worst["used"]))
+            reset = worst.get("reset")
+            # サービス全体の枠は、別枠を持つモデルを含まない（例: claude は Fable 以外）
+            excludes = [s for s in scopes if s is not None] if scope is None else []
+            name = service["name"]
+            if scope is not None:
+                name += f"（{scope}）"
+            elif excludes and service.get("base_limits_all"):
+                name += f"（{'・'.join(excludes)} 以外）"
+            models.append({
+                **base,
+                "id": service["key"] if scope is None else f"{service['key']}:{slug(scope)}",
+                "name": name,
+                "scope": scope,
+                "excludes": excludes,
+                "status": status,
+                "reason": reason,
+                "used_percent": round(used, 1),
+                "remaining_percent": round(100 - used, 1),
+                "limiting_window": worst["label"],
+                "resets_at": datetime.fromtimestamp(reset).astimezone().isoformat() if reset else None,
+                "resets_in_seconds": max(0, int(reset - now)) if reset else None,
+            })  # fmt: skip
+    models.sort(key=lambda m: (STATUSES.index(m["status"]), -(m["remaining_percent"] or 0)))
+    return models
+
+
+# ---------------------------------------------------------------- 表示まわり
+
+
+class Style:
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+    def __call__(self, text, *codes):
+        if not self.enabled or not codes:
+            return text
+        return f"\033[{';'.join(codes)}m{text}\033[0m"
+
+
+BOLD, DIM, RED, YELLOW, GREEN, CYAN = "1", "2", "31", "33", "32", "36"
+
+
+def severity(used):
+    return RED if used >= CRIT else YELLOW if used >= WARN else GREEN
+
+
+def width(text):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def pad(text, size):
+    return text + " " * max(0, size - width(text))
+
+
+def format_time(ts):
+    dt = datetime.fromtimestamp(ts)
+    return f"{dt.month}/{dt.day}({WEEKDAYS[dt.weekday()]}) {dt:%H:%M}"
+
+
+def format_remaining(seconds):
+    if seconds <= 0:
+        return "まもなく"
+    minutes = int(seconds // 60)
+    days, hours, mins = minutes // 1440, minutes % 1440 // 60, minutes % 60
+    if days:
+        return f"あと{days}日{hours}時間"
+    if hours:
+        return f"あと{hours}時間{mins}分"
+    return f"あと{max(mins, 1)}分"
+
+
+def bar(used, elapsed, style, size):
+    """消費率のバー。elapsed（期間の経過率 0〜1）があれば、その位置に縦線を置く。"""
+    filled = min(size, max(0, round(used / 100 * size)))
+    if used > 0 and filled == 0:
+        filled = 1
+    marker = None if elapsed is None else min(size - 1, int(elapsed * size))
+    color = severity(used)
+    cells = []
+    for i in range(size):
+        if i == marker:
+            cells.append(style("┃", BOLD))
+        elif i < filled:
+            cells.append(style("█", color))
+        else:
+            cells.append(style("░", DIM))
+    return "".join(cells)
+
+
+def render_verdicts(models, style, compact):
+    marks = {"recommended": ("✓", GREEN), "caution": ("!", YELLOW), "avoid": ("✗", RED)}
+    name_width = max(width(m["name"]) for m in models)
+    lines = ["", style("おすすめ判定", BOLD) + style("（上にあるものほど優先）", DIM)]
+    for m in models:
+        mark, color = marks[m["status"]]
+        verdict = style(pad(f"{mark} {STATUS_LABELS[m['status']]}", 10), color, BOLD)
+        if compact:  # 狭い端末では理由を次の行に送る
+            lines += [f"  {verdict}  {m['name']}", "      " + style(m["reason"], DIM)]
+        else:
+            lines.append(f"  {verdict}  {pad(m['name'], name_width)}  {style(m['reason'], DIM)}")
+    return lines
+
+
+def render(results, models, style, now, cols=200):
+    compact = cols < 112  # 1行に収まらない幅では、バーを縮めて「残り」列を省く
+    size = BAR_WIDTH // 2 if compact else BAR_WIDTH
+    lines = [
+        style("AI 利用枠", BOLD) + style(f"  {datetime.fromtimestamp(now):%Y-%m-%d %H:%M} 時点", DIM),
+        style("█ 消費済み  ░ 残り  ┃ 期間の経過位置（█ が ┃ を越えていたら使うペースが速い）", DIM),
+    ]
+    label_width = max(
+        [width(r["label"]) for s in results for r in s.get("rows", [])] or [0]
+    )
+    for service in results:
+        title = style(service["name"], BOLD, CYAN)
+        age = now - service.get("fetched_at", now)
+        if service.get("cached"):
+            minutes = int(age // 60)
+            title += style(f"  {f'{minutes}分前' if minutes else '1分以内'}に取得したキャッシュ", DIM)
+        lines += ["", title]
+        if "error" in service:
+            lines.append("  " + style(f"✗ 取得できません: {service['error']}", RED))
+            continue
+        for r in service["rows"]:
+            used = min(100.0, max(0.0, r["used"]))
+            elapsed = elapsed_fraction(r, now)
+            percent = style(f"{used:5.1f}% 使用", severity(used), BOLD)
+            remaining = "" if compact else f"残り {100 - used:5.1f}%  "
+            if r["reset"]:
+                reset = f"↻ {format_time(r['reset'])}  {format_remaining(r['reset'] - now)}"
+            else:
+                reset = style("↻ 未開始（使い始めると期間が始まります）", DIM)
+            lines.append(
+                f"  {pad(r['label'], label_width)}  {bar(used, elapsed, style, size)}  {percent}  {remaining}{reset}"
+            )
+        for note in service.get("notes", []):
+            lines.append(style(f"  · {note}", DIM))
+    return "\n".join(lines + render_verdicts(models, style, compact))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="usage", description="Claude / Codex / Gemini (agy) / Grok の利用枠をまとめて表示します。"
+    )
+    parser.add_argument(
+        "services", nargs="*", metavar="SERVICE", help=f"表示するサービス（省略時は全部）: {' '.join(SERVICES)}"
+    )
+    parser.add_argument("--version", action="version", version=f"usage {VERSION}", help="バージョンを表示して終了する")
+    parser.add_argument("--json", action="store_true", help="整形済みの結果を JSON で出力する")
+    parser.add_argument("--no-color", action="store_true", help="色を付けない")
+    parser.add_argument("--timeout", type=float, default=20, metavar="秒", help="サービスごとの待ち時間（既定 20 秒）")
+    parser.add_argument(
+        "--cache-ttl",
+        type=float,
+        default=CACHE_SECONDS,
+        metavar="秒",
+        help=f"取得結果を使い回す時間（既定 {CACHE_SECONDS} 秒。取得失敗は最長 {ERROR_CACHE_SECONDS} 秒）",
+    )
+    parser.add_argument("--no-cache", action="store_true", help="キャッシュを使わず、いま取り直す（結果は保存する）")
+    args = parser.parse_args()
+
+    unknown = [s for s in args.services if s not in SERVICES]
+    if unknown:
+        parser.error(f"不明なサービス: {' '.join(unknown)}（指定できるのは {' '.join(SERVICES)}）")
+    keys = [k for k in SERVICES if k in args.services] or list(SERVICES)
+
+    now = time.time()
+    results = gather(keys, args.timeout, 0 if args.no_cache else args.cache_ttl, now)
+    now = time.time()  # 取得にかかった時間のぶん進める
+    models = judge_models(results, now)
+
+    if args.json:
+        payload = {
+            "schema": 1,
+            "generated_at": datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
+            # 判定ごとのモデル id。recommended は優先順（先頭から使う）
+            **{status: [m["id"] for m in models if m["status"] == status] for status in STATUSES},
+            "models": models,
+            "services": results,
+        }
+        json.dump(payload, sys.stdout, ensure_ascii=False, indent=2)
+        print()
+    else:
+        color = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
+        cols = shutil.get_terminal_size().columns if sys.stdout.isatty() else 200
+        print(render(results, models, Style(color), now, cols))
+    # 全滅したときだけ失敗扱いにする（一部の失敗は画面で分かる）
+    return 1 if all("error" in r for r in results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

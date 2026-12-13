@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+# 念のため: 認証情報やキャッシュをここに置いても追跡しない
+auth.json
+*.credentials.json
+services.json
+.env
