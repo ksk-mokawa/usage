@@ -6,12 +6,16 @@
 
 import importlib.machinery
 import importlib.util
+import io
+import json
 import os
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp()
 sys.dont_write_bytecode = True
@@ -22,6 +26,130 @@ usage = importlib.util.module_from_spec(importlib.util.spec_from_loader("usage_c
 loader.exec_module(usage)
 
 WEEK = 10080
+
+
+class AgentTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, XDG_CONFIG_HOME=tmp.name, XDG_CACHE_HOME=tmp.name, HOME=tmp.name)
+        env.start()
+        self.addCleanup(env.stop)
+        self.path = Path(tmp.name) / "usage/config.json"
+        self.path.parent.mkdir()
+        self.team = str(Path(tmp.name) / ".claude-team")
+        self.cli = [
+            "--provider", "claude", "--name", "Claude Personal",
+            "--provider", "claude", "--id", "claude-team", "--name", "Claude Team",
+            "--config-dir", "~/.claude-team",
+        ]
+
+    def test_default_and_xdg(self):
+        self.assertEqual([a.id for a in usage.parse_args([])[1]], ["claude", "codex", "gemini", "grok"])
+        for value in ("", "relative"):
+            with patch.dict(os.environ, XDG_CONFIG_HOME=value):
+                self.assertEqual(usage.config_path(), Path.home() / ".config/usage/config.json")
+
+    def test_config_matches_cli_and_filters_in_config_order(self):
+        self.path.write_text(json.dumps({"agents": [
+            {"provider": "claude", "name": "Claude Personal"},
+            {"provider": "claude", "id": "claude-team", "name": "Claude Team", "config-dir": "~/.claude-team"},
+            {"provider": "grok"},
+        ]}))
+        agents = usage.parse_args(["claude-team", "claude"])[1]
+        self.assertEqual(agents, usage.parse_args(self.cli)[1])
+        self.assertEqual(agents[0].config_dir, "")
+        self.assertEqual(agents[1].config_dir, self.team)
+        self.assertEqual(usage.parse_args(["claude-team"])[1], agents[1:])
+
+    def test_direct_mode_ignores_bad_config(self):
+        self.path.write_text("{")
+        self.assertEqual(usage.parse_args(["--provider=codex"])[1], [usage.Agent("codex", "codex", "Codex")])
+
+    def test_bad_inputs(self):
+        with redirect_stderr(io.StringIO()):
+            for argv in (["--name", "Team"], ["--provider", "claude", "codex"],
+                         ["--provider", "claude", "--provider", "claude"],
+                         ["--provider", "codex", "--config-dir", "/tmp"],
+                         ["--provider", "claude", "--id", "a", "--id", "b"], ["unknown"]):
+                with self.subTest(argv=argv), self.assertRaises(SystemExit) as error:
+                    usage.parse_args(argv)
+                self.assertEqual(error.exception.code, 2)
+            for data in ("{", "{}", '{"agents":[]}', '{"agents":[{"provider":"claude","config_dir":"/tmp"}]}'):
+                self.path.write_text(data)
+                with self.subTest(data=data), self.assertRaises(SystemExit):
+                    usage.parse_args([])
+
+    def test_same_source_with_different_ids_is_rejected(self):
+        for directory in ([], ["--config-dir", "~/.claude-team"]):
+            argv = ["--provider", "claude", *directory, "--provider", "claude", "--id", "team", *directory]
+            with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+                usage.parse_args(argv)
+            self.assertIn("取得先が同じ", errors.getvalue())
+
+    def test_cache_separates_directories_even_with_default_id(self):
+        def fetch(timeout, directory=None):
+            return {"rows": [usage.row("週間", 80 if directory else 10)]}
+
+        with patch.dict(usage.SERVICES, claude=("Claude", fetch)):
+            def read(*options):
+                agents = usage.parse_args(["--provider", "claude", *options])[1]
+                return usage.gather(agents, 5, 300, time.time())[0]
+
+            self.assertEqual(read()["rows"][0]["used"], 10)
+            self.assertEqual(read("--config-dir", self.team)["rows"][0]["used"], 80)
+            cached = read("--config-dir", "~/.claude-team/", "--name", "Team")
+            self.assertEqual((cached["cached"], cached["name"]), (True, "Team"))
+            self.assertEqual(read()["rows"][0]["used"], 10)
+
+    def test_json_and_partial_failure(self):
+        def fetch(timeout, directory=None):
+            if directory:
+                raise usage.Unavailable("未ログイン")
+            return {"rows": [usage.row("週間", 10), usage.row("週間", 95, scope="Fable")]}
+
+        output = io.StringIO()
+        with patch.dict(usage.SERVICES, claude=("Claude", fetch)), redirect_stdout(output), \
+                patch.object(sys, "argv", ["usage", "--json", *self.cli]):
+            self.assertEqual(usage.main(), 0)
+        data = json.loads(output.getvalue())
+        self.assertEqual(data["schema"], 1)
+        self.assertEqual(data["recommended"], ["claude"])
+        self.assertCountEqual(data["avoid"], ["claude:fable", "claude-team"])
+        self.assertEqual([s["name"] for s in data["services"]], ["Claude Personal", "Claude Team"])
+        self.assertNotIn(self.team, output.getvalue())
+
+    def test_help_example_routes_two_accounts_and_keeps_limits_separate(self):
+        import shlex
+
+        help_text = io.StringIO()
+        with redirect_stdout(help_text), self.assertRaises(SystemExit):
+            usage.parse_args(["--help"])
+        example = help_text.getvalue().split("まとめて確認\n", 1)[1].split("\n\n")[0]
+        argv = shlex.split(example.replace(chr(92) + "\n", ""))
+
+        def lookup(command, timeout):
+            service = command[command.index("-s") + 1]
+            account = "personal" if service == "Claude Code-credentials" else "team"
+            return {"claudeAiOauth": {"accessToken": account}}
+
+        def response(url, account, *args):
+            return {"seven_day": {"utilization": {"personal": 95, "team": 10}[account]}}
+
+        output = io.StringIO()
+        with patch.object(usage, "run_json", lookup), patch.object(usage, "http_json", response), \
+                patch.object(sys, "argv", argv + ["--json"]), redirect_stdout(output):
+            self.assertEqual(usage.main(), 0)
+        data = json.loads(output.getvalue())
+        self.assertEqual(data["recommended"], ["claude-team"])
+        self.assertEqual(data["avoid"], ["claude"])
+
+    def test_missing_team_does_not_try_default(self):
+        with patch.object(usage, "run_json", side_effect=usage.Unavailable("未登録")) as lookup:
+            result = usage.collect(usage.parse_args(self.cli)[1][1], 5)
+        self.assertIn("error", result)
+        lookup.assert_called_once()
+        self.assertNotIn("Claude Code-credentials", lookup.call_args[0][0])
 
 
 class CacheTest(unittest.TestCase):
@@ -46,7 +174,7 @@ class CacheTest(unittest.TestCase):
     def run_at(self, ttl, offset):
         """(今回取得した回数, キャッシュを使ったか) を返す。"""
         before = self.calls
-        result = usage.gather(["a"], 5, ttl, self.now + offset)[0]
+        result = usage.gather([usage.Agent("a", "a", "A")], 5, ttl, self.now + offset)[0]
         return self.calls - before, result["cached"]
 
     def test_reuses_within_ttl_and_refetches_after(self):

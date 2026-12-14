@@ -44,7 +44,7 @@ usage --version
 ## 使い方
 
 ```bash
-usage                 # 4 サービスすべて
+usage                 # 設定した全エージェント（設定なしなら4サービス）
 usage codex grok      # 指定したサービスだけ（claude / codex / gemini / grok）
 usage --json          # JSON で出力
 usage --no-cache      # キャッシュを使わず、いま取り直す
@@ -53,7 +53,53 @@ usage --timeout 30    # サービスごとの待ち時間を秒で指定（既�
 usage --no-color      # 色を付けない（パイプ時と NO_COLOR 指定時は自動で無色）
 ```
 
-終了コードは、指定したサービスがすべて取得に失敗したときだけ 1 で、それ以外は 0 です。
+終了コードは、1件以上取得できれば 0、すべて取得に失敗したら 1、引数や設定の誤りは 2 です。
+
+## Claude の個人契約と会社契約を一緒に表示する
+
+普段は `claude` で個人契約を使い、`CLAUDE_CONFIG_DIR="$HOME/.claude-team" claude` で会社契約を使う場合の例です。両方の Claude Code にログインしておきます。
+
+```bash
+usage \
+  --provider claude --name "Claude Personal" \
+  --provider claude --id claude-team --name "Claude Team" --config-dir "~/.claude-team"
+```
+
+`--provider` を指定すると設定ファイルを読みません。次の `--provider` までが1件です。`--json` や `--no-cache` は全件に適用されます。位置引数の ID とは併用できません。
+
+### 毎回同じ組み合わせで使う場合
+
+`$XDG_CONFIG_HOME/usage/config.json`（既定 `~/.config/usage/config.json`）に次のように書きます。ファイルがあるときは `agents` に記載したものだけを記載順に表示します。
+
+```json
+{
+  "agents": [
+    { "provider": "claude", "name": "Claude Personal" },
+    {
+      "provider": "claude",
+      "id": "claude-team",
+      "name": "Claude Team",
+      "config-dir": "~/.claude-team"
+    },
+    { "provider": "codex" },
+    { "provider": "gemini" },
+    { "provider": "grok" }
+  ]
+}
+```
+
+```bash
+usage                      # 上の5件を表示
+usage claude claude-team    # Claude の2契約だけを表示
+usage claude-team --json    # 会社契約だけを JSON で出力
+```
+
+- `provider` は必須です。`claude`、`codex`、`gemini`、`grok` から選びます。
+- `id` は省略すると `provider` と同じです。英数字で始まる英数字・ハイフン・アンダースコアの組み合わせで、一意にしてください。
+- `name` は表示名です。省略すると標準名になります。
+- `config-dir` は Claude 専用です。普段 `CLAUDE_CONFIG_DIR` に指定する絶対パスまたは `~/` で始まるパスを書きます。省略時は既定のキーチェーン項目を使います。会社契約が既定なら、会社側で省略して個人側に指定します。
+- 同じ取得先を別の ID で重複登録するとエラーになります。別の設定ディレクトリで同じアカウントにログインしている場合は検出できません。
+- Claude Code のキーチェーン項目名はバージョンによって変わる可能性があります。指定先の認証情報が読めない場合は、その ID だけ取得失敗になります。既定の契約には切り替えません。
 
 ## 表示の読み方
 
@@ -104,16 +150,18 @@ usage --no-color      # 色を付けない（パイプ時と NO_COLOR 指定時�
 }
 ```
 
-- `id` は枠のまとまりの名前で、モデル名そのものではありません。いま出る id は `claude`、`claude:fable`、`codex`、`gemini`、`grok` です。
+- `id` は枠のまとまりの名前で、モデル名そのものではありません。既定の例は `claude`、`claude:fable`、`codex`、`gemini`、`grok` です。
 - `claude` は、別枠を持つモデル（`excludes` に入るもの。いまは Fable）を含みません。
 - `models` と `recommended` の並び順が優先順位です。判定の軽い順、同じ判定の中では残りが多い順に並びます。
-- 取得に失敗したサービスは、id がサービス名の 1 件だけになり、`avoid` で `reason` に失敗内容が入ります。
+- 取得に失敗したサービスは、id がエージェント ID の 1 件だけになり、`avoid` で `reason` に失敗内容が入ります。
 - `services` には、サービスごとの枠の生データ（`rows`）と、キャッシュを使ったかどうか（`cached`）が入ります。
+
+`services[].key` と `models[].service` は設定した ID です。モデル別の ID は `claude-team:fable` のようになります。`recommended` は選択した全契約を含めて判定するため、自動化では用途に合う ID を位置引数で指定してください。
 
 ## キャッシュ
 
 - 取得結果を `~/.cache/usage/services.json`（権限 600）に保存し、既定で 5 分間使い回します。
-- 保存するのは利用枠の数値だけで、認証トークンは含みません。
+- キャッシュは provider、ID、正規化した設定ディレクトリごとに分けます。認証トークンは保存しません。同じ設定先でログインを切り替えた直後は `--no-cache` で更新してください。
 - 5 分以内でも、枠のリセット時刻を過ぎたら取り直します。
 - 取得失敗は最長 60 秒だけ使い回します。ログインし直した直後に古い失敗が出たら `usage --no-cache` で取り直せます。
 
