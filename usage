@@ -6,8 +6,10 @@
 """
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,16 +20,17 @@ import unicodedata
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 EXCLUDED_AGY_GROUPS = ("claude", "gpt")  # agy の枠グループ名にこの語を含むものは扱わない
 WARN, CRIT = 75, 90  # 消費率がこの値以上で黄・赤（判定では「注意」「非推奨」）にする
 PACE_MIN_USED = 50  # これ以上使っていて、期間の経過より速く減っている枠は「注意」にする
 CACHE_SECONDS = 300  # 取得結果を使い回す既定の時間
 ERROR_CACHE_SECONDS = 60  # 取得失敗を使い回す上限
-CACHE_VERSION = 2  # 保存する内容が変わったら上げる（古いキャッシュを使わせない）
+CACHE_VERSION = 3  # 保存する内容が変わったら上げる（古いキャッシュを使わせない）
 BAR_WIDTH = 24
 WEEKDAYS = "月火水木金土日"
 WINDOW_LABELS = {300: "5時間", 1440: "1日", 10080: "週間"}
@@ -109,11 +112,15 @@ def run_json(args, timeout, env=None, cwd=None):
     return json.loads(result.stdout)
 
 
-def fetch_claude(timeout):
+def fetch_claude(timeout, config_dir=None):
+    service = "Claude Code-credentials"
+    if config_dir:
+        # Claude Code の macOS 用プロファイル名。未登録時に既定の契約へ戻さない。
+        service += "-" + hashlib.sha256(config_dir.encode()).hexdigest()[:8]
     relogin = "Claude Code を起動してログインし直してください。"
     try:
         credentials = run_json(
-            ["/usr/bin/security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            ["/usr/bin/security", "find-generic-password", "-s", service, "-w"],
             timeout,
         )
         token = credentials["claudeAiOauth"]["accessToken"]
@@ -341,12 +348,25 @@ SERVICES = {
 }
 
 
-def collect(key, timeout):
+@dataclass(frozen=True)
+class Agent:
+    provider: str
+    id: str
+    name: str
+    config_dir: str = ""
+
+    @property
+    def cache_key(self):
+        # 表示名だけの変更では再取得しない。パス自体も保存しない。
+        return hashlib.sha256(json.dumps([self.provider, self.id, self.config_dir]).encode()).hexdigest()
+
+
+def collect(agent, timeout):
     """1サービス分を取得する。どんな失敗もここで受け止め、他のサービスに波及させない。"""
-    name, fetch = SERVICES[key]
+    _, fetch = SERVICES[agent.provider]
     started = time.monotonic()
     try:
-        result = fetch(timeout)
+        result = fetch(timeout, agent.config_dir) if agent.config_dir else fetch(timeout)
         if not result["rows"]:
             raise Unavailable("利用枠の情報がありません。")
     except Unavailable as exc:
@@ -358,8 +378,8 @@ def collect(key, timeout):
     except Exception as exc:  # 想定外の失敗でも他のサービスを巻き込まない。詳細は出さず種類だけ示す
         result = {"error": f"想定外のエラーで取得できません（{type(exc).__name__}）。"}
     return {
-        "key": key,
-        "name": name,
+        "key": agent.id,
+        "name": agent.name,
         "seconds": round(time.monotonic() - started, 1),
         "fetched_at": int(time.time()),
         **result,
@@ -413,19 +433,24 @@ def fresh(entry, ttl, now):
     return 0 <= age < ttl and not reset_passed
 
 
-def gather(keys, timeout, ttl, now):
+def gather(agents, timeout, ttl, now):
     cache = load_cache() if ttl > 0 else {}
-    results = {k: {**cache[k], "cached": True} for k in keys if fresh(cache.get(k), ttl, now)}
-    missing = [k for k in keys if k not in results]
+    results = {}
+    missing = []
+    for agent in agents:
+        entry = cache.get(agent.cache_key)
+        if fresh(entry, ttl, now):
+            results[agent.id] = {**entry, "name": agent.name, "cached": True}
+        else:
+            missing.append(agent)
     if missing:
-        with ThreadPoolExecutor(max_workers=len(missing)) as pool:
-            for result in pool.map(lambda k: collect(k, timeout), missing):
-                results[result["key"]] = {**result, "cached": False}
-        merged = {**load_cache(), **{k: {**results[k]} for k in missing}}
-        for entry in merged.values():
-            entry.pop("cached", None)
-        save_cache(merged)
-    return [results[k] for k in keys]
+        updates = {}
+        with ThreadPoolExecutor(max_workers=min(8, len(missing))) as pool:
+            for agent, result in zip(missing, pool.map(lambda a: collect(a, timeout), missing)):
+                results[agent.id] = {**result, "cached": False}
+                updates[agent.cache_key] = result
+        save_cache({**load_cache(), **updates})
+    return [results[a.id] for a in agents]
 
 
 # ---------------------------------------------------------------- おすすめ判定
@@ -630,13 +655,111 @@ def render(results, models, style, now, cols=200):
     return "\n".join(lines + render_verdicts(models, style, compact))
 
 
-def main():
+def config_path():
+    base = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    return (base if base.is_absolute() else Path.home() / ".config") / "usage" / "config.json"
+
+
+def configured_agents():
+    path = config_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return [{"provider": key} for key in SERVICES]
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path} を読み込めません（{exc}）") from None
+    if not isinstance(data, dict) or not isinstance(data.get("agents"), list) or not data["agents"]:
+        raise ValueError(f"{path} の agents に1件以上指定してください")
+    return data["agents"]
+
+
+AGENT_FIELDS = ("provider", "id", "name", "config-dir")
+
+
+class AgentOption(argparse.Action):
+    """--provider ごとに1件追加し、後続のオプションをその定義にだけ適用する。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if namespace.agents is None:
+            namespace.agents = []
+        if option_string == "--provider":
+            namespace.agents.append({})
+        if not namespace.agents:
+            parser.error(f"{option_string} の前に --provider を指定してください")
+        current = namespace.agents[-1]
+        field = option_string[2:]
+        if field in current:
+            parser.error(f"{option_string} が重複しています")
+        current[field] = values
+
+
+def select_agents(args):
+    if args.agents and args.ids:
+        raise ValueError("--provider と位置引数の ID は同時に指定できません")
+    agents = {}
+    sources = {}
+    for i, spec in enumerate(args.agents or configured_agents(), 1):
+        if not isinstance(spec, dict) or set(spec).difference(AGENT_FIELDS):
+            raise ValueError(f"agents の {i} 件目の項目が不正です（{', '.join(AGENT_FIELDS)}）")
+        for field, value in spec.items():
+            if not isinstance(value, str) or not value.strip() or not value.isprintable():
+                raise ValueError(f"agents の {i} 件目の {field} には空でない文字列を指定してください")
+        provider = spec.get("provider")
+        if provider not in SERVICES:
+            raise ValueError(f"agents の {i} 件目の provider は {', '.join(SERVICES)} から指定してください")
+        key = spec.get("id", provider)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", key):
+            raise ValueError("ID は英数字で始め、英数字、ハイフン、アンダースコアを使用してください")
+        if key in agents:
+            raise ValueError(f"ID {key} が重複しています。別の id を指定してください")
+        directory = spec.get("config-dir", "")
+        if directory:
+            if provider != "claude":
+                raise ValueError("config-dir は claude のみ指定できます")
+            directory = os.path.expanduser(directory)
+            if not os.path.isabs(directory):
+                raise ValueError("config-dir は絶対パスまたは ~/ で指定してください")
+            directory = os.path.normpath(directory)
+        source = (provider, directory)
+        if source in sources:
+            hint = "契約ごとに config-dir を確認してください。" if provider == "claude" else ""
+            raise ValueError(f"{sources[source]} と {key} の取得先が同じです。{hint}")
+        sources[source] = key
+        agents[key] = Agent(provider, key, spec.get("name", SERVICES[provider][0]), directory)
+    for key in args.ids:
+        if key not in agents:
+            raise ValueError(f"不明な ID: {key}（指定できるのは {' '.join(agents)}）")
+    return [a for a in agents.values() if not args.ids or a.id in args.ids]
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        prog="usage", description="Claude / Codex / Gemini (agy) / Grok の利用枠をまとめて表示します。"
+        prog="usage", description="Claude / Codex / Gemini (agy) / Grok の利用枠をまとめて表示します。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=r"""
+使用例
+  usage                         設定順に表示（設定なしなら4サービス）
+  usage claude claude-team      設定に登録した2つの ID だけを表示
+  usage claude-team --json      会社の枠だけを JSON で出力
+
+設定ファイルを使わず、個人と会社の Claude をまとめて確認
+  usage \
+    --provider claude --name "Claude Personal" \
+    --provider claude --id claude-team --name "Claude Team" --config-dir "~/.claude-team"
+
+--provider から次の --provider の手前までが1件です。位置引数の ID とは併用できません。
+設定ファイルは $XDG_CONFIG_HOME/usage/config.json（既定 ~/.config/usage/config.json）です。
+""",
     )
-    parser.add_argument(
-        "services", nargs="*", metavar="SERVICE", help=f"表示するサービス（省略時は全部）: {' '.join(SERVICES)}"
-    )
+    parser.add_argument("ids", nargs="*", metavar="ID", help="表示するエージェントの ID（複数可）")
+    group = parser.add_argument_group("エージェントを直接指定（設定ファイルを無視）")
+    for field, help_text in zip(AGENT_FIELDS, (
+        "取得先を指定して定義を開始（claude / codex / gemini / grok）",
+        "一意の ID（既定は provider）",
+        "表示名（既定は標準表示名）",
+        "Claude Code の CLAUDE_CONFIG_DIR（省略時は既定の契約）",
+    )):
+        group.add_argument("--" + field, action=AgentOption, dest="agents", metavar=field.upper(), help=help_text)
     parser.add_argument("--version", action="version", version=f"usage {VERSION}", help="バージョンを表示して終了する")
     parser.add_argument("--json", action="store_true", help="整形済みの結果を JSON で出力する")
     parser.add_argument("--no-color", action="store_true", help="色を付けない")
@@ -649,15 +772,17 @@ def main():
         help=f"取得結果を使い回す時間（既定 {CACHE_SECONDS} 秒。取得失敗は最長 {ERROR_CACHE_SECONDS} 秒）",
     )
     parser.add_argument("--no-cache", action="store_true", help="キャッシュを使わず、いま取り直す（結果は保存する）")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    try:
+        return args, select_agents(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
-    unknown = [s for s in args.services if s not in SERVICES]
-    if unknown:
-        parser.error(f"不明なサービス: {' '.join(unknown)}（指定できるのは {' '.join(SERVICES)}）")
-    keys = [k for k in SERVICES if k in args.services] or list(SERVICES)
 
+def main():
+    args, agents = parse_args()
     now = time.time()
-    results = gather(keys, args.timeout, 0 if args.no_cache else args.cache_ttl, now)
+    results = gather(agents, args.timeout, 0 if args.no_cache else args.cache_ttl, now)
     now = time.time()  # 取得にかかった時間のぶん進める
     models = judge_models(results, now)
 
