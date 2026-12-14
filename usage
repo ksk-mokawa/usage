@@ -8,6 +8,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -19,16 +20,16 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 EXCLUDED_AGY_GROUPS = ("claude", "gpt")  # agy の枠グループ名にこの語を含むものは扱わない
 WARN, CRIT = 75, 90  # 消費率がこの値以上で黄・赤（判定では「注意」「非推奨」）にする
 PACE_MIN_USED = 50  # これ以上使っていて、期間の経過より速く減っている枠は「注意」にする
-CACHE_SECONDS = 300  # 取得結果を使い回す既定の時間
+CACHE_SECONDS = 600  # 取得結果を使い回す既定の時間
 ERROR_CACHE_SECONDS = 60  # 取得失敗を使い回す上限
 CACHE_VERSION = 3  # 保存する内容が変わったら上げる（古いキャッシュを使わせない）
 BAR_WIDTH = 24
@@ -297,9 +298,12 @@ def grok_official(timeout):
 
 
 def fetch_grok(timeout):
+    deadline = time.monotonic() + timeout
     official = grok_official(timeout)
     if official:
         return official
+    if time.monotonic() >= deadline:
+        raise Unavailable(f"grok が {timeout:g} 秒以内に終わりません。")
     relogin = "grok を起動してログインし直してください。"
     try:
         credentials = json.loads((Path.home() / ".grok/auth.json").read_text())
@@ -319,11 +323,14 @@ def fetch_grok(timeout):
             f"アクセストークンが {format_time(expires)} に期限切れです。"
             "grok を起動してログイン状態を更新してください。"
         )
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Unavailable(f"grok が {timeout:g} 秒以内に終わりません。")
     data = http_json(
         "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
         account["key"],
         {"x-xai-token-auth": "xai-grok-cli"},
-        timeout,
+        remaining,
         relogin,
     )
     config = data["config"]
@@ -419,10 +426,17 @@ def fresh(entry, ttl, now):
     """キャッシュした1サービス分をまだ使ってよいか。"""
     if not isinstance(entry, dict) or not isinstance(entry.get("fetched_at"), (int, float)):
         return False
+    if entry["fetched_at"] < 0:
+        return False
     age = now - entry["fetched_at"]
     rows = entry.get("rows")
     if "error" not in entry and not (
-        isinstance(rows, list) and rows and all(isinstance(r, dict) and "used" in r and "label" in r for r in rows)
+        isinstance(rows, list) and rows and all(
+            isinstance(r, dict) and isinstance(r.get("label"), str)
+            and isinstance(r.get("used"), (int, float)) and math.isfinite(r["used"])
+            and (r.get("reset") is None or isinstance(r["reset"], (int, float)))
+            for r in rows
+        )
     ):
         return False  # 壊れた・古い形式のキャッシュは使わずに取り直す
     if "error" in entry:
@@ -433,9 +447,10 @@ def fresh(entry, ttl, now):
     return 0 <= age < ttl and not reset_passed
 
 
-def gather(agents, timeout, ttl, now):
+def gather(agents, timeout, ttl, now, progress=None):
     cache = load_cache() if ttl > 0 else {}
     results = {}
+    previous = {}
     missing = []
     for agent in agents:
         entry = cache.get(agent.cache_key)
@@ -443,12 +458,24 @@ def gather(agents, timeout, ttl, now):
             results[agent.id] = {**entry, "name": agent.name, "cached": True}
         else:
             missing.append(agent)
+            # リセット前の値や失敗はプレビューにも使わない。
+            if progress and fresh(entry, float("inf"), now) and "error" not in entry:
+                previous[agent.id] = entry
     if missing:
         updates = {}
+        # 8 件を超えるときも、時間がかかる外部 CLI を先に開始する。
+        missing.sort(key=lambda a: a.provider == "claude")
         with ThreadPoolExecutor(max_workers=min(8, len(missing))) as pool:
-            for agent, result in zip(missing, pool.map(lambda a: collect(a, timeout), missing)):
+            jobs = {pool.submit(collect, a, timeout): a for a in missing}
+            if progress:
+                progress(agents, results, previous)
+            for job in as_completed(jobs):
+                agent = jobs[job]
+                result = job.result()
                 results[agent.id] = {**result, "cached": False}
                 updates[agent.cache_key] = result
+                if progress and len(results) < len(agents):
+                    progress(agents, results, previous)
         save_cache({**load_cache(), **updates})
     return [results[a.id] for a in agents]
 
@@ -602,6 +629,54 @@ def bar(used, elapsed, style, size):
         else:
             cells.append(style("░", DIM))
     return "".join(cells)
+
+
+class Progress:
+    """取得中だけ、端末の高さと幅に収まる要約を上書きする。"""
+
+    def __init__(self):
+        self.lines = 0
+
+    def clear(self):
+        if self.lines:
+            sys.stdout.write("\r\033[K" + "\033[1A\r\033[K" * (self.lines - 1))
+            self.lines = 0
+
+    def __call__(self, agents, results, previous):
+        cols, height = shutil.get_terminal_size()
+        lines = [f"AI 利用枠  取得済み {len(results)}/{len(agents)}"]
+        now = time.time()
+        for agent in agents:
+            current = results.get(agent.id)
+            entry = current or previous.get(agent.id)
+            state = "取得中"
+            if current:
+                state = "キャッシュ" if current["cached"] else "取得済み"
+                if "error" in current:
+                    state = "取得失敗"
+            elif entry and fresh(entry, float("inf"), now):
+                state = f"更新中（前回 {format_time(entry['fetched_at'])}）"
+            else:
+                entry = None
+            line = f"{agent.name}  {state}"
+            if entry and "error" not in entry and entry.get("rows"):
+                line += "  " + "  ".join(f"{r['label']} {r['used']:.1f}% 使用" for r in entry["rows"])
+            lines.append("".join(c if c.isprintable() else " " for c in line))
+        self.clear()
+        visible = lines[:max(1, height - 1)]
+        print("\n".join(clip(line, cols - 1) for line in visible), end="", flush=True)
+        self.lines = len(visible)
+
+
+def clip(line, limit):
+    if width(line) <= limit:
+        return line
+    size = 0
+    for i, char in enumerate(line):
+        size += width(char)
+        if size >= limit:
+            return line[:i] + ("…" if limit > 0 else "")
+    return line
 
 
 def render_verdicts(models, style, compact):
@@ -794,7 +869,13 @@ def parse_args(argv=None):
 def main():
     args, agents = parse_args()
     now = time.time()
-    results = gather(agents, args.timeout, 0 if args.no_cache else args.cache_ttl, now)
+    interactive = not args.json and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    progress = Progress() if interactive else None
+    try:
+        results = gather(agents, args.timeout, 0 if args.no_cache else args.cache_ttl, now, progress)
+    finally:
+        if progress:
+            progress.clear()
     now = time.time()  # 取得にかかった時間のぶん進める
     models = judge_models(results, now)
 

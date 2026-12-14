@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -219,6 +220,90 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(self.run_at(300, 30), (0, True))
         self.assertEqual(self.run_at(300, 70), (1, False))
 
+    def test_expired_preview_is_never_a_result(self):
+        self.run_at(300, 0)
+        self.fail = True
+        agent = usage.Agent("a", "a", "A")
+        frames = []
+        result = usage.gather([agent], 5, 600, self.now + 700,
+                              lambda _, ready, old: frames.append((list(ready), list(old))))
+        self.assertEqual(frames, [([], ["a"])])
+        self.assertIn("error", result[0])
+        self.assertNotIn("rows", result[0])
+
+    def test_invalid_reset_or_bypassed_previous_value_is_hidden(self):
+        agent = usage.Agent("a", "a", "A")
+        for ttl, used, reset in [(600, None, self.reset), (600, 5, self.now), (0, 5, self.reset)]:
+            entry = {"rows": [{"label": "週間", "used": used, "reset": reset}], "fetched_at": self.now - 7200}
+            usage.save_cache({agent.cache_key: entry})
+            frames = []
+            result = usage.gather([agent], 5, ttl, self.now, lambda _, ready, old: frames.append(list(old)))
+            self.assertEqual(frames, [[]])
+            self.assertFalse(result[0]["cached"])
+
+    def test_progress_follows_completion_but_output_follows_config(self):
+        agents = [usage.Agent("a", key, key) for key in ("slow", "fast", "cached")]
+        usage.gather(agents[-1:], 5, 0, self.now)
+        release = threading.Event()
+        frames = []
+        collect = usage.collect
+
+        def fetch(agent, timeout):
+            if agent.id == "slow":
+                self.assertTrue(release.wait(3))
+            return collect(agent, timeout)
+
+        def progress(_, ready, previous):
+            frames.append(list(ready))
+            if "fast" in ready:
+                release.set()
+
+        with patch.object(usage, "collect", fetch):
+            result = usage.gather(agents, 5, 600, time.time(), progress)
+        self.assertEqual(frames, [["cached"], ["cached", "fast"]])
+        self.assertEqual([r["key"] for r in result], ["slow", "fast", "cached"])
+
+    def test_grok_starts_in_first_batch_with_many_claude_profiles(self):
+        agents = [usage.Agent("claude", f"c{i}", "Claude") for i in range(8)]
+        agents.append(usage.Agent("grok", "grok", "Grok"))
+        started = threading.Event()
+
+        def fetch(agent, timeout):
+            if agent.provider == "grok":
+                started.set()
+            self.assertTrue(started.wait(3))
+            return {"key": agent.id}
+
+        with patch.object(usage, "collect", fetch):
+            results = usage.gather(agents, 5, 0, self.now)
+        self.assertEqual([r["key"] for r in results], [a.id for a in agents])
+
+    def test_progress_is_terminal_only(self):
+        for tty, args, term, live in [(True, [], "xterm", True), (False, [], "xterm", False),
+                                      (True, ["--json"], "xterm", False), (True, [], "dumb", False)]:
+            out = io.StringIO()
+            out.isatty = lambda: tty
+            with patch.dict(os.environ, TERM=term), redirect_stdout(out), \
+                    patch.object(sys, "argv", ["usage", "--provider", "a", "--no-cache", "--no-color", *args]):
+                self.assertEqual(usage.main(), 0)
+            text = out.getvalue()
+            self.assertEqual("取得中" in text, live)
+            self.assertEqual("\033[" in text, live)
+            if args:
+                self.assertEqual(json.loads(text)["schema"], 1)
+            else:
+                self.assertEqual(text.count("おすすめ判定"), 1)
+
+    def test_preview_shows_age_and_clips_to_terminal_width(self):
+        agent = usage.Agent("a", "a", "A")
+        old = {"fetched_at": time.time() - 900, "rows": [usage.row("週間", 20)]}
+        out = io.StringIO()
+        with redirect_stdout(out), patch.object(usage.shutil, "get_terminal_size", return_value=(80, 24)):
+            usage.Progress()([agent], {}, {"a": old})
+        self.assertIn("更新中（前回", out.getvalue())
+        self.assertIn("20.0% 使用", out.getvalue())
+        self.assertLessEqual(usage.width(usage.clip("文字列の長い名前", 9)), 9)
+
     def test_cache_file_is_private(self):
         self.run_at(300, 0)
         self.assertEqual(os.stat(usage.cache_path()).st_mode & 0o777, 0o600)
@@ -287,6 +372,23 @@ class JudgeTest(unittest.TestCase):
             {"key": "c", "name": "C", "rows": [usage.row("週間", 5, None, WEEK)]},
         ]
         self.assertEqual([m["id"] for m in usage.judge_models(services, self.now)], ["c", "b", "a"])
+
+
+class GrokTest(unittest.TestCase):
+    def test_official_timeout_skips_fallback(self):
+        with patch.object(usage, "grok_official", return_value=None), \
+                patch.object(usage.time, "monotonic", side_effect=[10, 15]), patch.object(Path, "read_text") as read:
+            with self.assertRaises(usage.Unavailable):
+                usage.fetch_grok(5)
+            read.assert_not_called()
+
+    def test_fallback_uses_remaining_budget(self):
+        with patch.object(usage, "grok_official", return_value=None), \
+                patch.object(usage.time, "monotonic", side_effect=[10, 12, 13]), \
+                patch.object(Path, "read_text", return_value='[{"key":"test"}]'), \
+                patch.object(usage, "http_json", return_value={"config": {"creditUsagePercent": 5}}) as http:
+            usage.fetch_grok(5)
+            self.assertEqual(http.call_args.args[3], 2)
 
 
 if __name__ == "__main__":
