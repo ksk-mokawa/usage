@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "2.0.0"
 EXCLUDED_AGY_GROUPS = ("claude", "gpt")  # agy の枠グループ名にこの語を含むものは扱わない
 WARN, CRIT = 75, 90  # 消費率がこの値以上で黄・赤（判定では「注意」「非推奨」）にする
 PACE_MIN_USED = 50  # これ以上使っていて、期間の経過より速く減っている枠は「注意」にする
@@ -665,7 +665,7 @@ def configured_agents():
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return [{"provider": key} for key in SERVICES]
+        return None
     except (OSError, ValueError) as exc:
         raise ValueError(f"{path} を読み込めません（{exc}）") from None
     if not isinstance(data, dict) or not isinstance(data.get("agents"), list) or not data["agents"]:
@@ -696,9 +696,14 @@ class AgentOption(argparse.Action):
 def select_agents(args):
     if args.agents and args.ids:
         raise ValueError("--provider と位置引数の ID は同時に指定できません")
+    specs = args.agents or configured_agents()
+    if specs is None:
+        if not args.ids:
+            return []
+        specs = [{"provider": key} for key in SERVICES]
     agents = {}
     sources = {}
-    for i, spec in enumerate(args.agents or configured_agents(), 1):
+    for i, spec in enumerate(specs, 1):
         if not isinstance(spec, dict) or set(spec).difference(AGENT_FIELDS):
             raise ValueError(f"agents の {i} 件目の項目が不正です（{', '.join(AGENT_FIELDS)}）")
         for field, value in spec.items():
@@ -738,7 +743,8 @@ def parse_args(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=r"""
 使用例
-  usage                         設定順に表示（設定なしなら4サービス）
+  usage                         設定順に表示（設定なしならヘルプ）
+  usage claude codex            設定なしで Claude と Codex を表示
   usage claude claude-team      設定に登録した2つの ID だけを表示
   usage claude-team --json      会社の枠だけを JSON で出力
 
@@ -748,6 +754,8 @@ def parse_args(argv=None):
     --provider claude --id claude-team --name "Claude Team" --config-dir "~/.claude-team"
 
 --provider から次の --provider の手前までが1件です。位置引数の ID とは併用できません。
+設定ファイルも ID・--provider の指定もない場合は、ヘルプを表示して終了します（終了コード 0）。
+このとき --json 付きなら標準エラーにヘルプを表示し、終了コード 2 を返します。
 設定ファイルは $XDG_CONFIG_HOME/usage/config.json（既定 ~/.config/usage/config.json）です。
 """,
     )
@@ -774,9 +782,13 @@ def parse_args(argv=None):
     parser.add_argument("--no-cache", action="store_true", help="キャッシュを使わず、いま取り直す（結果は保存する）")
     args = parser.parse_args(argv)
     try:
-        return args, select_agents(args)
+        agents = select_agents(args)
     except ValueError as exc:
         parser.error(str(exc))
+    if not agents:
+        parser.print_help(file=sys.stderr if args.json else sys.stdout)
+        parser.exit(2 if args.json else 0)
+    return args, agents
 
 
 def main():
