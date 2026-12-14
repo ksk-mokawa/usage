@@ -48,7 +48,7 @@ usage                 # 設定した全エージェント（設定なしなら�
 usage codex grok      # 指定したサービスだけ（claude / codex / gemini / grok）
 usage codex --json    # Codex の結果を JSON で出力
 usage --no-cache      # キャッシュを使わず、いま取り直す
-usage --cache-ttl 60  # キャッシュの有効時間を秒で指定（既定 300）
+usage --cache-ttl 60  # キャッシュの有効時間を秒で指定（既定 600）
 usage --timeout 30    # サービスごとの待ち時間を秒で指定（既定 20）
 usage --no-color      # 色を付けない（パイプ時と NO_COLOR 指定時は自動で無色）
 ```
@@ -162,11 +162,27 @@ usage claude-team --json    # 会社契約だけを JSON で出力
 
 `services[].key` と `models[].service` は設定した ID です。モデル別の ID は `claude-team:fable` のようになります。`recommended` は選択した全契約を含めて判定するため、自動化では用途に合う ID を位置引数で指定してください。
 
+## 取得中の表示
+
+端末では最大 8 件を並列に取得し、設定順のまま、取得できた行から使用率を更新します。8 件を超える場合は起動に時間がかかる Codex・Gemini・Grok を先に起動します。
+
+```
+AI 利用枠  取得済み 2/4
+Claude  キャッシュ  週間（全モデル） 50.6% 使用
+Codex  取得済み  週間 7.0% 使用
+Gemini  取得中
+Grok  更新中（前回 12/14(月) 10:00）  週間クレジット 35.0% 使用
+```
+
+有効期限が切れた成功結果は取得日時付きで更新中だけ表示します。リセット済みの値や前回のエラーはプレビューに使いません。更新に失敗した場合は失敗を表示し、前回値でおすすめを判定することはありません。`--no-cache` または `--cache-ttl 0` で前回値も非表示になります。
+
+全件が揃ったら詳細とおすすめ判定をまとめて表示します。`--json`、パイプ、ファイルへの出力、`TERM=dumb` では途中経過を出しません。
+
 ## キャッシュ
 
-- 取得結果を `~/.cache/usage/services.json`（権限 600）に保存し、既定で 5 分間使い回します。
+- 取得結果を `~/.cache/usage/services.json`（権限 600）に保存し、既定で 10 分間使い回します。
 - キャッシュは provider、ID、正規化した設定ディレクトリごとに分けます。認証トークンは保存しません。同じ設定先でログインを切り替えた直後は `--no-cache` で更新してください。
-- 5 分以内でも、枠のリセット時刻を過ぎたら取り直します。
+- 10 分以内でも、枠のリセット時刻を過ぎたら取り直します。
 - 取得失敗は最長 60 秒だけ使い回します。ログインし直した直後に古い失敗が出たら `usage --no-cache` で取り直せます。
 
 ## 各サービスの取得方法
@@ -176,7 +192,7 @@ usage claude-team --json    # 会社契約だけを JSON で出力
 | Claude | キーチェーンの OAuth トークンで `api.anthropic.com/api/oauth/usage` を呼ぶ |
 | Codex | `codex app-server` に `account/rateLimits/read` を送る |
 | Gemini | `agy usage --json`（自動更新を止め、一時ディレクトリで実行）。「Claude and GPT」の枠は使わないので出しません |
-| Grok | 公式の `grok usage --json` を先に試し、対応していないビルドでは xAI の課金 API を呼ぶ |
+| Grok | 公式の `grok usage --json` を先に試し、対応していないビルドでは xAI の課金 API を呼ぶ。API のタイムアウトには `--timeout` から公式コマンドなどの経過時間を引いた残りを使う |
 
 ## 既知の注意点
 
