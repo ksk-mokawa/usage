@@ -44,8 +44,27 @@ class AgentTest(unittest.TestCase):
             "--config-dir", "~/.claude-team",
         ]
 
-    def test_default_and_xdg(self):
-        self.assertEqual([a.id for a in usage.parse_args([])[1]], ["claude", "codex", "gemini", "grok"])
+    def test_no_targets_shows_help_without_fetching(self):
+        help_text = io.StringIO()
+        with redirect_stdout(help_text), self.assertRaises(SystemExit):
+            usage.parse_args(["--help"])
+        for argv in ([], ["--no-cache"], ["--json"]):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(argv=argv), patch.object(sys, "argv", ["usage", *argv]), \
+                    patch.object(usage, "gather") as gather, redirect_stdout(out), redirect_stderr(err):
+                with self.assertRaises(SystemExit) as exit_info:
+                    usage.main()
+                gather.assert_not_called()
+                json_mode = "--json" in argv
+                self.assertEqual(exit_info.exception.code, 2 if json_mode else 0)
+                self.assertEqual(out.getvalue(), "" if json_mode else help_text.getvalue())
+                self.assertEqual(err.getvalue(), help_text.getvalue() if json_mode else "")
+
+    def test_explicit_ids_without_config(self):
+        agents = usage.parse_args(["grok", "claude", "--json"])[1]
+        self.assertEqual([a.id for a in agents], ["claude", "grok"])
+
+    def test_xdg_fallback(self):
         for value in ("", "relative"):
             with patch.dict(os.environ, XDG_CONFIG_HOME=value):
                 self.assertEqual(usage.config_path(), Path.home() / ".config/usage/config.json")
@@ -56,6 +75,7 @@ class AgentTest(unittest.TestCase):
             {"provider": "claude", "id": "claude-team", "name": "Claude Team", "config-dir": "~/.claude-team"},
             {"provider": "grok"},
         ]}))
+        self.assertEqual([a.id for a in usage.parse_args([])[1]], ["claude", "claude-team", "grok"])
         agents = usage.parse_args(["claude-team", "claude"])[1]
         self.assertEqual(agents, usage.parse_args(self.cli)[1])
         self.assertEqual(agents[0].config_dir, "")
